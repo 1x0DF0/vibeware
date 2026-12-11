@@ -950,6 +950,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+mod manifest;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

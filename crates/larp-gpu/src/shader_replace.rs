@@ -198,6 +198,32 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// A digest of every usable replacement (its program, stage, bytes, `.views`
+/// and `.interface`), for the pipelines' warm manifest
+/// (`pipeline::manifest`): a replacement changes a pipeline's blob name.
+pub(crate) fn identity() -> [u8; 32] {
+    static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+    *IDENTITY.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        let Some(Ok(files)) = FOLDER.get() else {
+            hash.update(b"no shader replacements");
+            return *hash.finalize().as_bytes();
+        };
+        let mut keys: Vec<&(String, &'static str)> = files.keys().collect();
+        keys.sort_unstable();
+        hash.update(&(keys.len() as u64).to_le_bytes());
+        for key in keys {
+            let file = &files[key];
+            let described = format!("{:?} {} {:?} {:?}", key, file.heap, file.views, file.interface);
+            for part in [described.as_bytes(), &file.bytes] {
+                hash.update(&(part.len() as u64).to_le_bytes());
+                hash.update(part);
+            }
+        }
+        *hash.finalize().as_bytes()
+    })
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
