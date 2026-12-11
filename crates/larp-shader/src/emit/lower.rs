@@ -2169,6 +2169,27 @@ pub fn heap_first_lane() -> bool {
     }
 }
 
+/// Whether the clean-up's `merge` ([`super::bitcode::opt`]) keeps a heap index that a uniform
+/// `createHandleFromHeap` takes apart from the same index a non-uniform one takes (the
+/// dedicated non-uniform handle of a measured buffer view, `Lower::size_view_handle`): on by
+/// default on every AMD host, else off; `LARP_HEAP_INDEX_APART=0|1` overrides.
+///
+/// Why: AMD's Windows shader compiler (amdxc64) reads a null pointer (`0xC0000005`, read
+/// `0x8`, `amdxc64.dll+0x861b9f`) while the pipeline is made when one index value feeds both
+/// a uniform and a non-uniform heap handle; seen on RDNA 4 (RX 9060 XT on compute
+/// `c1eee35dbc50a9ef`, RX 9070 XT). `size_view_handle` alone gives the size query its own
+/// handle, but the clean-up merged the two clamped indices back into one value. Port of the
+/// vodka fork's 6afd6b4 (`heap_index_kinds`, from upstream LarpCity #1723). Exact: it only
+/// keeps two equal values from being made one. It changes the translation, so it is part of
+/// the shader cache key ([`crate::SWITCHES`] and the `heap_index_apart` revision, `key.rs`).
+pub fn heap_index_apart() -> bool {
+    match std::env::var("LARP_HEAP_INDEX_APART").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd(),
+    }
+}
+
 /// Whether a pixel program's `dx.op.discard; ret void` exits are made one exit
 /// (`Module::unify_pixel_discards`, as DXC's `UnifyFunctionExitNodes` leaves them).
 /// `LARP_DEFER_DISCARDS=1` turns it on, `0` or unset leaves it off.

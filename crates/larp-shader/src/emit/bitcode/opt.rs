@@ -71,6 +71,11 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
+/// [`Module::heap_index_kinds`]: the index of a handle without the non-uniform mark.
+const UNIFORM_INDEX: u8 = 1;
+/// [`Module::heap_index_kinds`]: the index of a handle with the non-uniform mark.
+const NON_UNIFORM_INDEX: u8 = 2;
+
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -730,12 +735,58 @@ impl Module {
         })
     }
 
+    /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
+    /// take it ([`UNIFORM_INDEX`], [`NON_UNIFORM_INDEX`], both, or `0` for none).
+    ///
+    /// With [`crate::emit::heap_index_apart`], [`Self::merge`] keeps an index of one kind
+    /// apart from an equal index of the other, so that AMD's amdxc64 does not crash on a
+    /// buffer's size query's non-uniform handle sharing its index with the buffer's uniform
+    /// load handle (`+0x861b9f`, read `0x8`; vodka 6afd6b4, LarpCity #1723).
+    fn heap_index_kinds(&self) -> Vec<u8> {
+        let mut kinds = vec![0u8; self.insts.len()];
+        for inst in &self.insts {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+                continue;
+            }
+            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                continue;
+            };
+            kinds[index as usize] |= match self.int_k(flag) {
+                Some((_, 0)) => UNIFORM_INDEX,
+                _ => NON_UNIFORM_INDEX,
+            };
+        }
+        kinds
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
+        // Heap indices of uniform and of non-uniform handles stay apart
+        // ([`Self::heap_index_kinds`]); empty when the switch is off.
+        let mut index_kinds = if crate::emit::heap_index_apart() {
+            self.heap_index_kinds()
+        } else {
+            Vec::new()
+        };
+        // Whether instruction `i` may not be made `first`, and if it may, `first` takes
+        // `i`'s kinds as well.
+        let mut kept_apart = |i: u32, first: V| {
+            let V::Inst(f) = first else { return false };
+            let (Some(&a), Some(&b)) = (index_kinds.get(i as usize), index_kinds.get(f as usize))
+            else {
+                return false;
+            };
+            if a != 0 && b != 0 && a != b {
+                return true;
+            }
+            index_kinds[f as usize] |= a;
+            false
+        };
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
@@ -842,10 +893,11 @@ impl Module {
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
                     match joins.get(&key) {
-                        Some(&first) => {
+                        Some(&first) if !kept_apart(p, first) => {
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
+                        Some(_) => {}
                         None => {
                             joins.insert(key, V::Inst(p));
                         }
@@ -882,13 +934,20 @@ impl Module {
                     _ => false,
                 };
                 if unchanging && let Some(key) = self.key(i) {
-                    if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                    match known.get(&key) {
+                        Some(&first) if !kept_apart(i, first) => {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        // Kept apart: the first stays what the blocks below
+                        // find (and stays known after this block's walk).
+                        Some(_) => {}
+                        None => {
+                            known.insert(key.clone(), V::Inst(i));
+                            added.push(key);
+                        }
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -896,7 +955,9 @@ impl Module {
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = read.get(&key) {
+                    if let Some(&first) = read.get(&key)
+                        && !kept_apart(i, first)
+                    {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
@@ -1191,5 +1252,94 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod heap_index_tests {
+    use super::*;
+    use crate::emit::lower::TEST_HOST_AMD;
+
+    /// A program that makes a buffer's load handle (uniform) and its size query's handle
+    /// (`nonuniform`) from two equal clamped indices, as `Lower::size_view_handle` does, and
+    /// uses both. Returns the module and the two handles.
+    fn two_handles(nonuniform: bool) -> (Module, u32, u32) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let id_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let thread_id = m.function("dx.op.threadId.i32", id_ty, Some(Attr::ReadNone), false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let binary = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let use_ty = m.func_ty(void, vec![i32t, i32t]);
+        let store = m.function("dx.op.bufferStore.i32", use_ty, None, false);
+        let b = m.new_block();
+        let (op_id, op_min, op_heap, op_store) = (m.i32(93), m.i32(40), m.i32(218), m.i32(69));
+        let (zero, limit) = (m.i32(0), m.i32(1_000_000));
+        let (no, mark) = (m.bool(false), m.bool(nonuniform));
+        let x = m.call(b, thread_id, vec![op_id, zero]);
+        let load_index = m.call(b, binary, vec![op_min, x, limit]);
+        let load = m.call(b, heap, vec![op_heap, load_index, no, no]);
+        let size_index = m.call(b, binary, vec![op_min, x, limit]);
+        let size = m.call(b, heap, vec![op_heap, size_index, no, mark]);
+        m.call(b, store, vec![op_store, load]);
+        m.call(b, store, vec![op_store, size]);
+        m.terminate(b, Term::Ret);
+        let (V::Inst(load), V::Inst(size)) = (load, size) else { unreachable!() };
+        (m, load, size)
+    }
+
+    fn index_of(m: &Module, handle: u32) -> V {
+        let Op::Call(_, args) = &m.insts[handle as usize].op else { panic!("not a call") };
+        args[1]
+    }
+
+    /// The two handles' indices after the clean-up, with [`TEST_HOST_AMD`] `amd`.
+    fn optimised(amd: bool, nonuniform: bool) -> (V, V) {
+        let (mut m, load, size) = two_handles(nonuniform);
+        let was = TEST_HOST_AMD.replace(Some(amd));
+        m.optimise(ALL);
+        TEST_HOST_AMD.set(was);
+        (index_of(&m, load), index_of(&m, size))
+    }
+
+    #[test]
+    fn a_uniform_and_a_non_uniform_handle_keep_their_own_index_on_amd() {
+        if std::env::var_os("LARP_HEAP_INDEX_APART").is_some() {
+            return;
+        }
+        let (load, size) = optimised(true, true);
+        assert_ne!(load, size, "amdxc64 +0x861b9f: one index for both kinds of handle");
+    }
+
+    #[test]
+    fn equal_indices_are_one_where_the_switch_is_off_or_the_kinds_agree() {
+        if std::env::var_os("LARP_HEAP_INDEX_APART").is_some() {
+            return;
+        }
+        // Not AMD: as before.
+        let (load, size) = optimised(false, true);
+        assert_eq!(load, size);
+        // Two uniform handles' indices are one value on any host.
+        let (load, size) = optimised(true, false);
+        assert_eq!(load, size);
+    }
+
+    #[test]
+    fn heap_index_kinds_marks_each_index_by_its_handles() {
+        let (m, load, size) = two_handles(true);
+        let kinds = m.heap_index_kinds();
+        let (V::Inst(l), V::Inst(s)) = (index_of(&m, load), index_of(&m, size)) else {
+            panic!("indices are instructions")
+        };
+        assert_eq!(kinds[l as usize], UNIFORM_INDEX);
+        assert_eq!(kinds[s as usize], NON_UNIFORM_INDEX);
+        assert_eq!(kinds.iter().filter(|&&k| k != 0).count(), 2);
     }
 }
