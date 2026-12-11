@@ -649,6 +649,9 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// Where the walk of the current input is, so the next frame is found
+    /// without counting its packet's frames again.
+    walk: xma::FrameCursor,
     trace: Trace,
 }
 
@@ -847,6 +850,7 @@ impl Xma {
             pcm: VecDeque::new(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            walk: xma::FrameCursor::default(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1043,7 +1047,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_with_cursor(data, at, &mut voice.walk) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -1074,6 +1078,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
         pcm.truncate(keep);
         next = context.field(3, 0, 26) as usize;
+        voice.walk = xma::FrameCursor::default();
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
         }
@@ -1782,6 +1787,7 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             skip: 0,
             ended: true,
+            walk: xma::FrameCursor::default(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2131,6 +2137,7 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            walk: xma::FrameCursor::default(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2288,6 +2295,7 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            walk: xma::FrameCursor::default(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,

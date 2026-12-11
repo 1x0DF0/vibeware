@@ -124,9 +124,51 @@ impl Cursor<'_> {
     }
 }
 
+/// Where a walk of [`read_frame_with_cursor`] calls is: the next frame's
+/// start and its number among the frames that begin in its packet, so the
+/// next read need not count the packet's frames again from its first one.
+/// It holds only while the buffer, the start and the packet's header are
+/// the ones it was made for; otherwise the frames are counted as before.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameCursor {
+    data: usize,
+    len: usize,
+    start: usize,
+    header: u32,
+    number: u32,
+}
+
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    read_frame_counted(data, start, None).map(|(frame, _)| frame)
+}
+
+/// [`read_frame`] for a walk from frame to frame: the same frame, and
+/// `cursor` kept for the next. Finding where the next frame starts counts the
+/// frames before this one in its packet; walking a packet of `n` frames took
+/// `n²/2` length reads that way, and takes `n` with the cursor
+/// (LarpCity `#3828`, by way of the vodka fork).
+pub fn read_frame_with_cursor(data: &[u8], start: usize, cursor: &mut FrameCursor) -> Option<Frame> {
+    let header = |at: usize| data.get(at / 8..at / 8 + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let word = header(start / PACKET_BITS * PACKET_BITS);
+    let known = (cursor.data == data.as_ptr() as usize
+        && cursor.len == data.len()
+        && cursor.start == start
+        && word.is_some_and(|w| w == cursor.header))
+    .then_some(cursor.number);
+    *cursor = FrameCursor::default();
+    let (frame, next_number) = read_frame_counted(data, start, known)?;
+    if let (Some(next), Some(number), Some(header)) = (frame.next, next_number, word) {
+        *cursor = FrameCursor { data: data.as_ptr() as usize, len: data.len(), start: next, header, number };
+    }
+    Some(frame)
+}
+
+/// The frame at `start`, and the number in its packet of the frame after it
+/// when that one begins right after it in the same packet. `known` is this
+/// frame's number, when a walk knows it.
+fn read_frame_counted(data: &[u8], start: usize, known: Option<u32>) -> Option<(Frame, Option<u32>)> {
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
@@ -170,35 +212,49 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
     let end = cursor.pos;
-    let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    let (next, next_number) = match next_frame(data, start, end, known) {
+        Some((next, number)) => (Some(next), number),
+        None => (None, None),
+    };
+    Some((
+        Frame {
+            data: out,
+            bits,
+            start,
+            next,
+        },
+        next_number,
+    ))
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
-/// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+/// packet is padding. With it, that frame's number in the packet when it
+/// begins right after this one and this one's number is sure: `known` (from
+/// a walk), or counted from the packet's first frame landing on `start`.
+fn next_frame(data: &[u8], start: usize, end: usize, known: Option<u32>) -> Option<(usize, Option<u32>)> {
     let index = start / PACKET_BITS;
     let header = packet(data, index)?;
-    let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
-    while at < start {
-        let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
-        // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
-            return None;
+    let (number, sure) = match known {
+        Some(number) => (number, true),
+        None => {
+            let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+            let mut number = 0;
+            while at < start {
+                let mut cursor = Cursor { data, pos: at };
+                let bits = cursor.bits(LENGTH_BITS)? as usize;
+                // The same rule as `read_frame`: a length that does not cover its own
+                // field is not a frame. A zero length would never move `at`, so a
+                // damaged packet would loop here for good.
+                if bits <= LENGTH_BITS as usize {
+                    return None;
+                }
+                at += bits;
+                number += 1;
+            }
+            (number, at == start)
         }
-        at += bits;
-        number += 1;
-    }
+    };
     let last = number + 1 >= header.frames;
     let mut end = end;
     // A frame that ends in a packet where no frame begins (the tail of a frame
@@ -206,7 +262,12 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     // packet that has frames.
     let ends_in_packet_without_frames =
         end / PACKET_BITS != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end / PACKET_BITS)?.frames == 0;
-    if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) || ends_in_packet_without_frames {
+    let jumps =
+        end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) || ends_in_packet_without_frames;
+    // Counting from the packet's first frame would land on `end` one frame
+    // after landing on `start`.
+    let next_number = (sure && !jumps && end / PACKET_BITS == index).then(|| number + 1);
+    if jumps {
         // The next frame begins in the next packet of this stream that has one;
         // a packet with none (a frame spans all of it) holds no start.
         let mut next = (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
@@ -217,7 +278,7 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
-    (end / 8 < data.len()).then_some(end)
+    (end / 8 < data.len()).then_some((end, next_number))
 }
 
 // Bitstream reading inside a frame.
@@ -2142,6 +2203,70 @@ mod tests {
                 assert_eq!(packet(&data, index).is_some(), index < packets, "{index}");
             }
         }
+    }
+
+    /// A walk with [`read_frame_with_cursor`] reads the same frames as
+    /// [`read_frame`] (bits, start, next and payload), over clean streams,
+    /// damaged ones and noise, with seeks to any bit, a cursor carried over
+    /// to another buffer and a packet header rewritten under the walk; and
+    /// the cursor is used (a frame past the packet's first read by number).
+    #[test]
+    fn cursor_walks_read_the_frames_read_frame_reads() {
+        let same = |a: &Option<Frame>, b: &Option<Frame>, what: &str| match (a, b) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                assert_eq!((a.bits, a.start, a.next, &a.data), (b.bits, b.start, b.next, &b.data), "{what}");
+            }
+            _ => panic!("{what}: {} against {}", a.is_some(), b.is_some()),
+        };
+        let mut noise = Noise(0x510e_527f_ade6_82d1);
+        let mut used = 0usize;
+        let mut cursor = FrameCursor::default();
+        for round in 0..90 {
+            let packets = 1 + round % 5;
+            let density = [0, 0, 1, 2][round / 3 % 4];
+            let (mut data, _) = match round % 3 {
+                0 => (noise.bytes(packets * PACKET_BYTES, density), 0),
+                _ => noise_stream(&mut noise, packets, density),
+            };
+            if round % 3 == 2 {
+                for _ in 0..noise.below(16) {
+                    let bit = noise.below(data.len() * 8);
+                    data[bit / 8] ^= 0x80 >> (bit % 8);
+                }
+            }
+            // The cursor of the last round's buffer is not this one's.
+            let mut at = packet(&data, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize);
+            let mut steps = 0;
+            while let Some(bit) = at {
+                steps += 1;
+                if steps > data.len() {
+                    panic!("round {round}: the walk does not end");
+                }
+                let what = format!("round {round}, bit {bit}");
+                let before = cursor;
+                let plain = read_frame(&data, bit);
+                let walked = read_frame_with_cursor(&data, bit, &mut cursor);
+                same(&plain, &walked, &what);
+                if before.start == bit && before.number > 0 {
+                    used += 1;
+                }
+                at = plain.and_then(|f| f.next);
+                match noise.below(16) {
+                    // A seek to any bit (the cursor does not hold there).
+                    0 => at = Some(noise.below(data.len() * 8 + 64)),
+                    // The current packet's header rewritten under the walk.
+                    1 if at.is_some() => {
+                        let p = at.unwrap() / PACKET_BITS;
+                        if p < packets {
+                            set_bits(&mut data, p * PACKET_BITS, 32, noise.next() as u32);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(used > 100, "the cursor was used {used} times");
     }
 
     /// Walks and decodes saved input buffers (`LARP_XMA_STREAMS=<dir>` of
