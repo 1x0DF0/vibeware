@@ -164,7 +164,36 @@ impl Pending {
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        // With the warm manifest (`LARP_WARM_MANIFEST`), one whose blob's
+        // name an earlier run noted and which is on disk is passed over
+        // before it is described at all (`super::manifest`).
+        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let decision = super::manifest::warm_decision(
+            super::manifest::mode(),
+            warming,
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
+        );
+        let skip = decision == super::manifest::Warm::Skip;
+        let (mut made, passed) = if skip {
+            (None, true)
+        } else {
+            let _ = super::blobs::take_last_name();
+            let (made, passed) = super::blobs::unless_on_disk(warming, host);
+            let name = super::blobs::take_last_name();
+            let checked = match (decision, expected.as_deref()) {
+                (super::manifest::Warm::Verify, Some(expected)) => {
+                    super::manifest::verified(&self.key, expected, name.as_deref())
+                }
+                _ => true,
+            };
+            if (made.is_some() || passed) && !self.computes() {
+                super::manifest::note(&self.key, name);
+            } else if !checked {
+                super::manifest::forget(&self.key);
+            }
+            (made, passed)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,12 +205,19 @@ impl Pending {
                 !asked
             };
             if released {
+                if skip {
+                    super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                }
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
                 return;
             }
+            let _ = super::blobs::take_last_name();
             made = host();
+            if made.is_some() {
+                super::manifest::note(&self.key, super::blobs::take_last_name());
+            }
         }
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
@@ -1167,6 +1203,9 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
+        // Before any listed pipeline is queued: those it names with a blob on
+        // disk are passed over undescribed (`Pending::make`).
+        super::manifest::load();
         let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
@@ -1380,6 +1419,8 @@ fn progress() {
                         tracing::info!(
                             made,
                             held_ms = held_ms(),
+                            not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                            not_described_warm_manifest = super::manifest::SKIPPED.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
@@ -1765,6 +1806,7 @@ fn say_drained() {
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            not_described_warm_manifest = super::manifest::SKIPPED.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
