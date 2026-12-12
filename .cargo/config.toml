@@ -3,3 +3,7 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# C sources built with the host compiler (libdeflate through `libdeflate-sys`, mimalloc): MSVC's
+# `stdatomic.h` (libdeflate's atomics) needs C11, which cc-rs does not ask for by default.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
