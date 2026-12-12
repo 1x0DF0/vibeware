@@ -2013,6 +2013,10 @@ fn create() -> windows::core::Result<Host> {
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         larp_shader::emit::set_host_rdna2(rdna2);
+        // RDNA 4 by the card's id, from the list the RDNA 4-only shader forms were checked on
+        // (`amdgen::rdna4_checked`), under Windows only (`larp_shader::emit::set_host_rdna4`).
+        let rdna4 = is_amd && !on_wine() && ids.is_some_and(|(_, device)| crate::amdgen::rdna4_checked(device));
+        larp_shader::emit::set_host_rdna4(rdna4);
         if is_amd {
             let driver = adapter
                 .as_ref()

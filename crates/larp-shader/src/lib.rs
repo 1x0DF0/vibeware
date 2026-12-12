@@ -65,8 +65,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MIRROR_MAKEUP",
+    "LARP_PLAIN_MINMAX",
+    "LARP_RDNA4_HAIR_WAVE64",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_WAVE32_LANE_MASK",
 ];
 
 #[cfg(test)]

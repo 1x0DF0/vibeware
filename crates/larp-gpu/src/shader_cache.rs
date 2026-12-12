@@ -92,6 +92,17 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
     ]);
+    // And, on an RDNA 4 host, the RDNA 4-only forms as they come out there (their defaults
+    // follow the card): nothing elsewhere, so the keys of other hosts stay as they were.
+    if larp_shader::emit::host_is_rdna4() {
+        hash.update(b"rdna4\0");
+        hash.update(&[u8::from(larp_shader::emit::rdna4_hair_wave64())]);
+    }
+    // And whether min and max are the host's own (on by default on RDNA 2 and RDNA 4): nothing
+    // where they are not, so the keys of other hosts stay as they were.
+    if larp_shader::emit::plain_minmax() {
+        hash.update(b"plain_minmax\0");
+    }
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
