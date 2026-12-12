@@ -2263,6 +2263,22 @@ pub fn plain_minmax() -> bool {
     }
 }
 
+/// Whether a wave32 pixel or vertex program's own lane number (`v_mbcnt` of all lanes) is kept
+/// below 32 ([`Lower::valu`] `v_mbcnt_lo_u32_b32`): a host may run such a program in waves of 64
+/// lanes (neither stage can declare its wave size), which are then two of its waves, and the count
+/// below a lane stopped at 32 in the whole upper half. Off by default; `LARP_WAVE32_LANE_MASK=1`
+/// turns it on.
+///
+/// Why: on Linux (RADV, pixel waves of 64) the glass program `b37565055f2f7d3b` dithers its
+/// light-grid corner with that number plus a frame counter, and 4 of every 8 rows read one corner:
+/// flickering horizontal bands (upstream 00779b829). Off here because AMD's Windows driver is not
+/// known to run pixel programs in waves of 64; the value is unchanged on a 32-lane host wave either
+/// way. Part of the shader cache key ([`crate::SWITCHES`], the `wave32_lane_mask` revision in
+/// `key.rs`).
+pub fn wave32_lane_mask() -> bool {
+    matches!(std::env::var("LARP_WAVE32_LANE_MASK").ok().as_deref().map(str::trim), Some("1"))
+}
+
 /// The program [`rdna4_hair_wave64`] is about.
 pub(super) const RDNA4_HAIR_SHADOW: u64 = 0x0a5e_cfee_6b79_e13b;
 
@@ -12715,13 +12731,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -12736,7 +12756,17 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 && wave32_lane_mask() {
+                    // The lane's own number in a wave32 program is 0 to 31, and a
+                    // host wave of 64 is two of its waves: lanes 32 to 63 are 0 to
+                    // 31 of the second. Left as the host's lane, the count below
+                    // stopped at 32 in the whole upper half of a host wave (the
+                    // glass program `b37565055f2f7d3b` dithers with it: flickering
+                    // bands on RADV). Nothing changes in a host wave of 32.
+                    // [`wave32_lane_mask`]
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {

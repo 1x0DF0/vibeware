@@ -69,6 +69,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_RDNA4_HAIR_WAVE64",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_WAVE32_LANE_MASK",
 ];
 
 #[cfg(test)]
