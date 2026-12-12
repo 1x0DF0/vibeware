@@ -1201,6 +1201,22 @@ impl AudioMixUnlock {
     }
 }
 
+/// The title's wait for one of its fences to reach a value
+/// (`larpcity/larp#4477`, from the vodka fork): `wait(fence, value, desc,
+/// mode)`, where `fence` is the device's fence object (its vtable entry
+/// +0x60 gives the address of its value) and `desc` points at two words,
+/// a context and the comparison function. Its render thread ends each frame
+/// in it, polling the fence's memory with `Sleep(0)`
+/// (`larp_gpu::framewaits`).
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    /// Offset in the image of the default comparison function: a `desc`
+    /// with a null context and this one waits for the value to reach
+    /// `value` (modulo wrap-around).
+    pub default_compare: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1229,6 +1245,7 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1303,6 +1320,15 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            // push r15, r14, r13, r12, rsi, rdi, rbp, rbx; sub rsp, 58h.
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {

@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -57,6 +57,38 @@ pub(crate) extern "system" fn create(
 fn set_event(event: usize) {
     // SAFETY: the title passed an event handle.
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
+}
+
+/// Whether [`set`] wakes threads blocked in [`wait_on_address`] on a
+/// fence's value: turned on once by the title fence wait hook
+/// (`LARP_OPT_FENCE_WAIT`, apps/larp `hooks::fence_wait`), so without it a
+/// signal costs what it did.
+static ADDRESS_WAKES: AtomicBool = AtomicBool::new(false);
+
+/// Makes every later [`set`] wake the threads waiting on the fence's value
+/// with [`wait_on_address`] (`WakeByAddressAll`).
+pub fn wake_address_waiters() {
+    ADDRESS_WAKES.store(true, Ordering::Release);
+}
+
+fn wake_address(addr: *const c_void) {
+    if ADDRESS_WAKES.load(Ordering::Acquire) {
+        // SAFETY: any address is a key; nothing is read through it.
+        unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(addr) };
+    }
+}
+
+/// `WaitOnAddress`: blocks until `addr` is woken while it holds something
+/// other than `*cmp`, or `timeout_ms` passes. True when woken (which may be
+/// spurious: the caller reads the value again).
+///
+/// # Safety
+///
+/// `addr` and `cmp` must be valid, readable and aligned for `size` bytes
+/// for the whole call, and `size` 1, 2, 4 or 8.
+pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
+    // SAFETY: by contract.
+    unsafe { windows_sys::Win32::System::Threading::WaitOnAddress(addr, cmp, size, timeout_ms) != 0 }
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -117,6 +149,7 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    wake_address((&raw const fence.value).cast());
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
@@ -157,3 +190,42 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread blocked in `wait_on_address` on a value is woken by the
+    /// wake `set` makes, well before its timeout.
+    #[test]
+    fn address_wait_is_woken() {
+        static VALUE: AtomicU64 = AtomicU64::new(1);
+        wake_address_waiters();
+        let waiter = std::thread::spawn(|| {
+            let start = std::time::Instant::now();
+            let mut seen = VALUE.load(Ordering::Acquire);
+            while seen < 2 {
+                // SAFETY: a static aligned qword and a local one.
+                unsafe { wait_on_address((&raw const VALUE).cast(), (&raw const seen).cast(), 8, 5_000) };
+                seen = VALUE.load(Ordering::Acquire);
+            }
+            start.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        VALUE.store(2, Ordering::Release);
+        wake_address((&raw const VALUE).cast());
+        let waited = waiter.join().unwrap();
+        assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+    }
+
+    /// With the value already moved, the wait returns at once.
+    #[test]
+    fn address_wait_returns_on_changed_value() {
+        let value = AtomicU64::new(7);
+        let stale = 6u64;
+        let start = std::time::Instant::now();
+        // SAFETY: local aligned qwords.
+        unsafe { wait_on_address((&raw const value).cast(), (&raw const stale).cast(), 8, 5_000) };
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+}

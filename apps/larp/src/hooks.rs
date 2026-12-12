@@ -2,7 +2,161 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// `LARP_OPT_FENCE_WAIT` (default on; `0`/`off`/`false`/`no` off, read once
+/// at start): the title's fence wait (`larp_game::hooks::FenceWait`) blocks
+/// in `WaitOnAddress` on the fence's value, woken by the signal, instead of
+/// polling it with `Sleep(0)` (from the vodka fork, `larpcity/larp#4477`
+/// and `#5602`).
+fn fence_wait_enabled(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+/// Address of the title's default comparison function, in this image.
+static FENCE_DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FENCE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FENCE_FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static FENCE_SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static FENCE_TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static FENCE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// The longest one `WaitOnAddress` of the fence wait blocks before the
+/// value is read again (vodka v0.5.1, `larpcity/larp#5602`; it was 1 ms,
+/// which woke the render thread on the OS timer every millisecond of a
+/// 16-35 ms frame). A signal wakes it at once (`larp_gpu::fence::set`), so
+/// this is only a safety net for a value moved without one.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
+/// Detours the title's fence wait (`larp_game::hooks::FenceWait`), if it
+/// is a build we have it for and `LARP_OPT_FENCE_WAIT` does not turn it
+/// off: a wait with the default comparison spins briefly on the fence's
+/// value, then blocks in `WaitOnAddress` until a signal wakes it, where
+/// the title polls with `Sleep(0)` and so takes a core and the scheduler's
+/// time while its render thread waits for the card. Any other wait (a
+/// context, another comparison, a value of all ones) goes to the title's.
+/// The detour checks the function's first bytes, so another build is left
+/// alone. Call before the title runs.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    let enabled = fence_wait_enabled(std::env::var("LARP_OPT_FENCE_WAIT").ok().as_deref());
+    if !enabled {
+        tracing::info!("hook: title fence wait left as is (LARP_OPT_FENCE_WAIT off)");
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: none for this build (fence wait): it polls with Sleep(0)");
+        return;
+    };
+    FENCE_DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; `detour` checks the prologue.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG)
+    } {
+        Ok(()) => {
+            larp_hle::wake_address_waiters();
+            tracing::info!("hook: title fence wait blocks in WaitOnAddress (LARP_OPT_FENCE_WAIT)");
+        }
+        Err(e) => tracing::warn!("hook: title fence wait at title+{:#x} not detoured: {e}", f.rva),
+    }
+}
+
+/// The title's wait descriptor: a context for the comparison, and the
+/// comparison.
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// The title's default comparison: `observed` has reached `expected`,
+/// counting wrap-around (bit 55 of the difference is its sign).
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FENCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != FENCE_DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the fence is the device's (`larp_gpu::fence`), whose vtable
+    // entry +0x60 is its GPU address: the address of its value.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FENCE_FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            FENCE_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` a local one.
+        let woken = unsafe {
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &FENCE_WAKE_HITS } else { &FENCE_TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
+                tracing::info!(
+                    fast_hits = FENCE_FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = FENCE_SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = FENCE_WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = FENCE_TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = FENCE_TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FENCE_FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            FENCE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -2511,5 +2665,31 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
+    }
+}
+
+#[cfg(test)]
+mod fence_wait_tests {
+    use super::{fence_reached, fence_wait_enabled};
+
+    #[test]
+    fn switch_defaults_on() {
+        assert!(fence_wait_enabled(None));
+        assert!(fence_wait_enabled(Some("1")));
+        assert!(fence_wait_enabled(Some("")));
+        for off in ["0", "off", "OFF", "false", "No", " 0 "] {
+            assert!(!fence_wait_enabled(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn reached_counts_wrap_around() {
+        assert!(fence_reached(5, 5));
+        assert!(fence_reached(6, 5));
+        assert!(!fence_reached(4, 5));
+        assert!(!fence_reached(0, 1));
+        // Past the top: a small value after a wrap has reached a large one.
+        assert!(fence_reached(2, u64::MAX - 1));
+        assert!(!fence_reached(u64::MAX - 1, 2));
     }
 }
