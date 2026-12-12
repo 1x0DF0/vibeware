@@ -1126,6 +1126,329 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     }
 }
 
+/// `LARP_PHASE_QUEUE_WAIT` and `LARP_LIGHTING_FIRST`: on unless `0` (or
+/// `off`, `false`, `no`).
+fn phase_switch_on(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+/// The title's ring of parallel render-phase jobs, for [`queue_room`].
+struct QueueRoom {
+    queued: usize,
+    lock_fn: extern "system" fn(usize),
+    unlock_fn: extern "system" fn(usize),
+    ring: usize,
+    taken: usize,
+    pushed: usize,
+    /// The offset in a job's slot of its phase's number.
+    id: usize,
+    /// The spare command-buffer chunk tokens (0: not known for the build).
+    spare: usize,
+    /// `LARP_LIGHTING_FIRST` (on unless `0`).
+    lighting_first: bool,
+}
+
+static QUEUE_ROOM: std::sync::OnceLock<QueueRoom> = std::sync::OnceLock::new();
+
+/// The ring's capacity (the title's `cmp eax, 80h`).
+const QUEUE_SLOTS: i32 = 128;
+
+/// The render phase of the frame's lighting (its number in a job's slot).
+const LIGHTING: u32 = 1;
+/// The fewest spare command-buffer chunk tokens with which lighting is
+/// moved to the head: a job past the fifth of its round starts with no
+/// chunk budget and lives on those tokens (a city frame never had fewer
+/// than 20 in the fork's measurement, `LARP_CHUNK_TIMES` there).
+const LIGHTING_FIRST_SPARE: i32 = 16;
+/// Lighting's slot as pushed this frame, and the ring index its push puts
+/// it at, until the next push moves it ([`lighting_first`]).
+static LIGHTING_SLOT: AtomicUsize = AtomicUsize::new(0);
+static LIGHTING_AT: AtomicUsize = AtomicUsize::new(0);
+/// Moves, and the ones left out, by [`LightingMove`].
+static LIGHTING_MOVES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// What became of a lighting job noted at its push, at the next push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightingMove {
+    /// Changed places with the job at the ring's head.
+    Moved = 0,
+    /// Left: fewer than [`LIGHTING_FIRST_SPARE`] spare chunk tokens.
+    FewTokens = 1,
+    /// Left: a recording thread has taken it already (or its index is no
+    /// longer among the queued entries).
+    Taken = 2,
+    /// Left: it is at the head already.
+    AtHead = 3,
+    /// Left: a null entry (the end of a thread's turn, a barrier) lies
+    /// between the head and it; moving it would carry a job across it.
+    Barrier = 4,
+}
+
+/// The decision of [`lighting_first`], on the ring as `read` and `write`
+/// see it (128 entries): `head` the index of the oldest queued entry,
+/// `queued` how many there are, `at` the index lighting's slot `pending`
+/// was pushed at, `spare` the spare chunk tokens. Moves only a job that is
+/// still queued, only within one run of jobs with no null between the
+/// head and it (both checks added in this port; the fork checked the
+/// pointer at `at` and a null at the head), and only with enough spare
+/// tokens.
+fn lighting_move(
+    read: impl Fn(usize) -> usize,
+    mut write: impl FnMut(usize, usize),
+    head: usize,
+    queued: i32,
+    at: usize,
+    pending: usize,
+    spare: i32,
+) -> LightingMove {
+    let behind = at.wrapping_sub(head) & 127;
+    if queued <= 0 || behind >= queued as usize || read(at) != pending {
+        return LightingMove::Taken;
+    }
+    if behind == 0 {
+        return LightingMove::AtHead;
+    }
+    if (0..behind).any(|k| read((head + k) & 127) == 0) {
+        return LightingMove::Barrier;
+    }
+    if spare < LIGHTING_FIRST_SPARE {
+        return LightingMove::FewTokens;
+    }
+    let first = read(head);
+    write(head, pending);
+    write(at, first);
+    LightingMove::Moved
+}
+
+/// Unless `LARP_LIGHTING_FIRST=0`, at a push onto the ring (under its lock,
+/// before the push): the lighting job pushed last time, if no thread has
+/// taken it yet, changes places with the job at the ring's head, so the
+/// next recording thread to take one takes it; and a lighting job being
+/// pushed now is noted for the next push. The title pushes a frame's 80 or
+/// so parallel jobs within 0.1 ms, lighting the 74th, and the recording
+/// threads take them in that order: lighting (10 ms, the longest) started
+/// some 12.5 ms into the round and ended it, with the other threads idle
+/// (Edynu's city Tracy capture, 757 frames). Only lighting moves: handing
+/// out every longest phase first ran the heaviest jobs together, emptied
+/// the spare chunk tokens and deadlocked (the fork's removed
+/// `LARP_PHASE_ORDER`, e8a86d35).
+fn lighting_first(r: &QueueRoom, slot: usize) {
+    let pending = LIGHTING_SLOT.swap(0, Ordering::Relaxed);
+    if pending != 0 {
+        let at = LIGHTING_AT.load(Ordering::Relaxed);
+        let ring = r.ring as *mut usize;
+        // SAFETY: the title's ring (128 entries), its take index, count and
+        // spare tokens, under the ring's lock, which the caller holds.
+        let outcome = unsafe {
+            let head = ((r.taken as *const i32).read_volatile().wrapping_add(1) as u32 as usize) & 127;
+            let queued = (r.queued as *const i32).read_volatile();
+            let spare = if r.spare != 0 { (r.spare as *const i32).read_volatile() } else { i32::MAX };
+            lighting_move(
+                |i| ring.add(i & 127).read_volatile(),
+                |i, v| ring.add(i & 127).write_volatile(v),
+                head,
+                queued,
+                at,
+                pending,
+                spare,
+            )
+        };
+        let n = LIGHTING_MOVES[outcome as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        let said = match outcome {
+            LightingMove::Moved => n == 1 || n.is_power_of_two() && n >= 1024,
+            LightingMove::FewTokens | LightingMove::Barrier => n <= 4 || n.is_power_of_two(),
+            LightingMove::Taken | LightingMove::AtHead => false,
+        };
+        if said {
+            tracing::info!(
+                moved = LIGHTING_MOVES[0].load(Ordering::Relaxed),
+                few_tokens = LIGHTING_MOVES[1].load(Ordering::Relaxed),
+                taken = LIGHTING_MOVES[2].load(Ordering::Relaxed),
+                at_head = LIGHTING_MOVES[3].load(Ordering::Relaxed),
+                barrier = LIGHTING_MOVES[4].load(Ordering::Relaxed),
+                "render phases: lighting taken first (LARP_LIGHTING_FIRST)"
+            );
+        }
+    }
+    // SAFETY: the slot the title set up for this push (its phase's number
+    // at +8), and the ring's push index, under its lock.
+    if slot != 0 && unsafe { ((slot + r.id) as *const u32).read_unaligned() } == LIGHTING {
+        let at = (unsafe { (r.pushed as *const i32).read_volatile() }.wrapping_add(1) as u32 as usize) & 127;
+        LIGHTING_AT.store(at, Ordering::Relaxed);
+        LIGHTING_SLOT.store(slot, Ordering::Relaxed);
+    }
+}
+
+/// The most entries the ring held at a push so far, the pushes that found it
+/// full, and the microseconds they waited in all.
+static QUEUE_PEAK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static QUEUE_FULL: AtomicU64 = AtomicU64::new(0);
+static QUEUE_FULL_US: AtomicU64 = AtomicU64::new(0);
+
+/// Called (through a stub, [`queue_room_stub`]) where the title has taken
+/// the ring's lock to push an entry and is about to check whether the ring
+/// is full, with the lock's address, and the job's slot where a phase's job
+/// is pushed (else 0). Returns with the lock held and room for the entry:
+/// while the ring is full the lock is let go, the thread yields (then
+/// sleeps a millisecond at a time) and takes the lock again, so the
+/// recording threads can take entries. The title's own code went on
+/// without the entry: a dropped job was waited for for ever by the render
+/// thread, and its watchdog ended the process 30 s later (two loads of the
+/// city save in Edynu's fork, 2026-12-10). Also notes the most entries
+/// seen, said at 96, 112 and 120 of 128; and moves lighting
+/// ([`lighting_first`]). In a Tracy build a phase's push is a zone "render
+/// job pushed" with the phase's number.
+extern "system" fn queue_room(lock: usize, slot: usize) {
+    let Some(r) = QUEUE_ROOM.get() else { return };
+    if slot != 0 {
+        let zone = larp_tracy::zone!("render job pushed");
+        if zone.on() {
+            // SAFETY: the slot the title set up for this push (its phase's
+            // number at +8), alive for the frame.
+            zone.value(u64::from(unsafe { ((slot + r.id) as *const u32).read_unaligned() }));
+        }
+    }
+    if r.lighting_first {
+        lighting_first(r, slot);
+    }
+    // SAFETY: the title's count of queued entries, under its lock, which
+    // the caller holds whenever it is read here.
+    let queued = || unsafe { (r.queued as *const i32).read_volatile() };
+    let now = queued();
+    let was = QUEUE_PEAK.fetch_max(now, Ordering::Relaxed);
+    if now > was {
+        for mark in [96, 112, 120] {
+            if was < mark && now >= mark {
+                tracing::warn!(
+                    queued = now,
+                    "render phases: the title's job queue held {now} of its {QUEUE_SLOTS} entries at a push (a full one \
+                     drops the entry; larp waits for room instead)"
+                );
+            }
+        }
+    }
+    if now < QUEUE_SLOTS {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut turns = 0u32;
+    while queued() >= QUEUE_SLOTS {
+        (r.unlock_fn)(lock);
+        if turns < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (r.lock_fn)(lock);
+        turns += 1;
+    }
+    let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let n = QUEUE_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = QUEUE_FULL_US.fetch_add(us, Ordering::Relaxed) + us;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            times = n,
+            waited_us = us,
+            all_ms = total / 1000,
+            "render phases: the title's job queue was full ({QUEUE_SLOTS}); the push waited for room instead of \
+             dropping the entry (which hung the title's render thread)"
+        );
+    }
+}
+
+/// The stub a full check's site calls (`larp_loader::call_stub`): the lock
+/// in `rcx` from the register that holds it there, the slot in `rdx` from
+/// `r14` (or 0), [`queue_room`] called with the stack aligned and its home
+/// space, every register the title keeps across a call kept; the title's
+/// code then pushes as when the ring was not full (it loads what it needs
+/// again: the count and index from memory, after the call to the lock that
+/// came before).
+fn queue_room_stub(lock_in_rdi: bool, slot_in_r14: bool, target: usize) -> Vec<u8> {
+    let mut s = Vec::with_capacity(32);
+    // sub rsp, 28h (the call to the stub left rsp 8 off 16).
+    s.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    // mov rcx, rdi | mov rcx, rbx
+    s.extend_from_slice(if lock_in_rdi { &[0x48, 0x89, 0xF9] } else { &[0x48, 0x89, 0xD9] });
+    // mov rdx, r14 | xor edx, edx
+    s.extend_from_slice(if slot_in_r14 { &[0x4C, 0x89, 0xF2] } else { &[0x31, 0xD2] });
+    // mov rax, target; call rax
+    s.extend_from_slice(&[0x48, 0xB8]);
+    s.extend_from_slice(&(target as u64).to_le_bytes());
+    s.extend_from_slice(&[0xFF, 0xD0]);
+    // add rsp, 28h; ret
+    s.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    s
+}
+
+/// Where the title pushes onto its ring of parallel render-phase jobs, the
+/// check for a full ring calls [`queue_room`] instead (on unless
+/// `LARP_PHASE_QUEUE_WAIT=0`), which also moves the frame's lighting job to
+/// the ring's head (on unless `LARP_LIGHTING_FIRST=0`). From Edynu's
+/// larp-amd-rdna (03205382, 790d789b, a16e4b3b). Call before the title
+/// runs, after `subrender::recording_threads`.
+pub fn phase_queue_room(blake3_hex: &str, base: usize) {
+    // LARP_PHASE_QUEUE_WAIT: `0` keeps the title's drop of an entry pushed
+    // onto a full ring (and with it, lighting first: both ride on the same
+    // call). Default on.
+    if !phase_switch_on(std::env::var("LARP_PHASE_QUEUE_WAIT").ok().as_deref()) {
+        tracing::info!(
+            "render phases: a full job queue drops the entry, as the title does, and lighting is not moved \
+             (LARP_PHASE_QUEUE_WAIT=0)"
+        );
+        return;
+    }
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let Some(j) = hooks.and_then(|h| h.phase_jobs) else {
+        return;
+    };
+    // SAFETY: the title's functions at those offsets of this exact image
+    // (its hash): `lock(&lock)` and `unlock(&lock)`.
+    let (lock_fn, unlock_fn) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.lock_fn),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.unlock_fn),
+        )
+    };
+    let spare = hooks.and_then(|h| h.command_chunks).map_or(0, |c| base + c.spare);
+    // LARP_LIGHTING_FIRST: `0` keeps the title's order of the frame's
+    // parallel render jobs. Default on (the fork's default since a16e4b3b).
+    let lighting_first = phase_switch_on(std::env::var("LARP_LIGHTING_FIRST").ok().as_deref());
+    let _ = QUEUE_ROOM.set(QueueRoom {
+        queued: base + j.queued,
+        lock_fn,
+        unlock_fn,
+        ring: base + j.ring,
+        taken: base + j.taken,
+        pushed: base + j.pushed,
+        id: j.id,
+        spare,
+        lighting_first,
+    });
+    let mut placed = 0;
+    let mut phase_placed = false;
+    for site in j.full_checks {
+        let stub = queue_room_stub(site.lock_in_rdi, site.slot_in_r14, queue_room as *const () as usize);
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; the bytes are whole instructions entered only at their
+        // first, compared before anything is written; no title code runs yet.
+        match unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) } {
+            Ok(()) => {
+                placed += 1;
+                phase_placed |= site.slot_in_r14;
+            }
+            Err(e) => tracing::warn!("hook: the render job queue's full check at title+{:#x} not placed: {e}", site.rva),
+        }
+    }
+    tracing::info!(
+        placed,
+        of = j.full_checks.len(),
+        lighting_first = lighting_first && phase_placed,
+        "render phases: a push onto the title's full job queue ({QUEUE_SLOTS} entries) waits for room instead of \
+         dropping the entry (LARP_PHASE_QUEUE_WAIT=0: as the title does); the frame's lighting job is taken first \
+         (LARP_LIGHTING_FIRST=0: the title's order)"
+    );
+}
+
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
@@ -2691,5 +3014,117 @@ mod fence_wait_tests {
         // Past the top: a small value after a wrap has reached a large one.
         assert!(fence_reached(2, u64::MAX - 1));
         assert!(!fence_reached(u64::MAX - 1, 2));
+    }
+}
+
+#[cfg(test)]
+mod phase_queue_tests {
+    use super::{LIGHTING_FIRST_SPARE, LightingMove, lighting_move, phase_switch_on, queue_room_stub};
+    use std::cell::RefCell;
+
+    /// A ring of 128 with `jobs` queued from `head` (pointers 0x1000 + k).
+    fn ring(head: usize, jobs: usize) -> RefCell<Vec<usize>> {
+        let mut r = vec![0xDEADusize; 128];
+        for k in 0..jobs {
+            r[(head + k) & 127] = 0x1000 + k;
+        }
+        RefCell::new(r)
+    }
+
+    fn run(r: &RefCell<Vec<usize>>, head: usize, queued: i32, at: usize, pending: usize, spare: i32) -> LightingMove {
+        lighting_move(|i| r.borrow()[i & 127], |i, v| r.borrow_mut()[i & 127] = v, head, queued, at, pending, spare)
+    }
+
+    #[test]
+    fn switches_default_on() {
+        assert!(phase_switch_on(None));
+        assert!(phase_switch_on(Some("1")));
+        for off in ["0", " 0", "off", "FALSE", "no"] {
+            assert!(!phase_switch_on(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn lighting_changes_places_with_the_head() {
+        let r = ring(10, 80);
+        let lighting = 0x1000 + 73;
+        assert_eq!(run(&r, 10, 80, 10 + 73, lighting, 40), LightingMove::Moved);
+        let r = r.borrow();
+        assert_eq!(r[10], lighting);
+        assert_eq!(r[83], 0x1000);
+        // Every other job is where it was: nothing lost or doubled.
+        let mut jobs: Vec<usize> = (0..80).map(|k| r[10 + k]).collect();
+        jobs.sort_unstable();
+        assert_eq!(jobs, (0..80).map(|k| 0x1000 + k).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_move_wraps_around_the_ring() {
+        let r = ring(120, 20);
+        let at = (120 + 15) & 127;
+        assert_eq!(run(&r, 120, 20, at, 0x1000 + 15, 40), LightingMove::Moved);
+        assert_eq!(r.borrow()[120], 0x1000 + 15);
+        assert_eq!(r.borrow()[at], 0x1000);
+    }
+
+    #[test]
+    fn a_taken_job_is_left_alone() {
+        // Taken: its index is behind the head, though the title left the
+        // pointer in the ring (the case the fork's check missed: swapping
+        // there would lose the head's job and run lighting twice).
+        let r = ring(10, 80);
+        r.borrow_mut()[5] = 0x7777;
+        let before = r.borrow().clone();
+        assert_eq!(run(&r, 10, 80, 5, 0x7777, 40), LightingMove::Taken);
+        assert_eq!(*r.borrow(), before);
+        // Another pointer where it was pushed.
+        assert_eq!(run(&r, 10, 80, 40, 0x7777, 40), LightingMove::Taken);
+        // Nothing queued.
+        assert_eq!(run(&r, 10, 0, 10, 0x1000, 40), LightingMove::Taken);
+        assert_eq!(*r.borrow(), before);
+    }
+
+    #[test]
+    fn a_job_at_the_head_stays() {
+        let r = ring(10, 80);
+        assert_eq!(run(&r, 10, 80, 10, 0x1000, 40), LightingMove::AtHead);
+    }
+
+    #[test]
+    fn a_null_before_it_is_a_barrier() {
+        for null_at in [10, 30] {
+            let r = ring(10, 80);
+            r.borrow_mut()[null_at] = 0;
+            let before = r.borrow().clone();
+            assert_eq!(run(&r, 10, 80, 50, 0x1000 + 40, 40), LightingMove::Barrier, "{null_at}");
+            assert_eq!(*r.borrow(), before);
+        }
+        // A null after it does not matter.
+        let r = ring(10, 80);
+        r.borrow_mut()[60] = 0;
+        assert_eq!(run(&r, 10, 80, 50, 0x1000 + 40, 40), LightingMove::Moved);
+    }
+
+    #[test]
+    fn few_spare_tokens_leave_the_order() {
+        let r = ring(10, 80);
+        let before = r.borrow().clone();
+        assert_eq!(run(&r, 10, 80, 50, 0x1000 + 40, LIGHTING_FIRST_SPARE - 1), LightingMove::FewTokens);
+        assert_eq!(*r.borrow(), before);
+        assert_eq!(run(&r, 10, 80, 50, 0x1000 + 40, LIGHTING_FIRST_SPARE), LightingMove::Moved);
+    }
+
+    #[test]
+    fn the_stub_passes_the_lock_and_the_slot() {
+        let s = queue_room_stub(false, true, 0x1122_3344_5566_7788);
+        assert_eq!(&s[..4], &[0x48, 0x83, 0xEC, 0x28]);
+        assert_eq!(&s[4..7], &[0x48, 0x89, 0xD9]); // mov rcx, rbx
+        assert_eq!(&s[7..10], &[0x4C, 0x89, 0xF2]); // mov rdx, r14
+        assert_eq!(&s[10..12], &[0x48, 0xB8]);
+        assert_eq!(&s[12..20], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&s[20..], &[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        let s = queue_room_stub(true, false, 0);
+        assert_eq!(&s[4..9], &[0x48, 0x89, 0xF9, 0x31, 0xD2]); // mov rcx, rdi; xor edx, edx
+        assert_eq!(*s.last().unwrap(), 0xC3);
     }
 }

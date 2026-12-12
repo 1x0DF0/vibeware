@@ -820,6 +820,66 @@ pub struct RenderPhases {
     pub names: &'static [(u32, &'static str)],
 }
 
+/// The queue by which the title's render thread hands the parallel render
+/// phases of a frame to its recording threads (`frame_run_render_phases`):
+/// for each such phase a job in a slot of its own (the slot's command list
+/// is submitted in the order of the slots), its pointer put in a ring of
+/// 128 under a lock, and a recording thread woken, which takes the ring's
+/// oldest pointer and runs the job (`apps/larp` `hooks.rs`,
+/// `LARP_PHASE_QUEUE_WAIT`, `LARP_LIGHTING_FIRST`; from Edynu's
+/// larp-amd-rdna). A null pointer ends a recording thread's turn.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseJobs {
+    /// The ring's lock, and the title's functions that take it and let it
+    /// go (`lock(&lock)`, a counting lock with a semaphore).
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    /// The ring of 128 job pointers, the index of the last one taken and
+    /// the number queued, both i32.
+    pub ring: usize,
+    pub taken: usize,
+    pub queued: usize,
+    /// The index of the last entry pushed (i32; the next goes one past it).
+    pub pushed: usize,
+    /// The offset in a job's slot of its phase's number (32 bits).
+    pub id: usize,
+    /// Where the title pushes onto the ring after taking its lock: `mov eax,
+    /// [queued]`, `cmp eax, 80h`, `jz <full>` (17 bytes). At a full ring the
+    /// title lets the lock go and goes on without the entry: a job dropped
+    /// so is waited for for ever by the render thread, a null one leaves a
+    /// recording thread that never ends its turn.
+    pub full_checks: &'static [QueueFullCheck],
+}
+
+/// One of [`PhaseJobs::full_checks`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueueFullCheck {
+    /// Its offset in the image.
+    pub rva: usize,
+    /// The 17 bytes there.
+    pub old: &'static [u8],
+    /// The register that holds the lock's address there: `rdi`, else `rbx`.
+    pub lock_in_rdi: bool,
+    /// Whether `r14` holds the entry pushed there (a job's slot: its phase
+    /// record at +0, the phase's number at +8); else the entry is a null.
+    pub slot_in_r14: bool,
+}
+
+/// The recording contexts' command-buffer chunks (`cmd_chunk_new(context,
+/// ...)`, called when a context's current chunk is full). A context may
+/// hold as many chunks as its budget word allows; past it the function
+/// takes a token from the spare count and waits while there is none. The
+/// budget a parallel phase's job starts with comes from a table of five
+/// (rva 0x9C3_D7F0), by the job's place in its round: made for the five
+/// recording threads the title has, so with more threads (`subrender`) the
+/// jobs past the fifth start with none and live on the spare tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandChunks {
+    /// The spare tokens (i32).
+    pub spare: usize,
+}
+
 /// The title's statements that a range of its graphics heap (regions R2 to
 /// R4) is written, for the heap as a card buffer (`larp_gpu` `heapfeed`).
 /// Each function is reached only by direct
@@ -1231,6 +1291,10 @@ pub struct Hooks {
     /// create the title's second batch of pipelines, and it ends by
     /// waiting for all its pipeline jobs (`shd_pso_jobs_wait_all`).
     pub render_phases_create: Option<Function>,
+    /// The parallel render phases' queue ([`PhaseJobs`]).
+    pub phase_jobs: Option<PhaseJobs>,
+    /// The recording contexts' command-buffer chunks ([`CommandChunks`]).
+    pub command_chunks: Option<CommandChunks>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
     /// with the state object alone. It runs the tick's job graph (the pads
@@ -1499,6 +1563,46 @@ const HOOKS: &[Hooks] = &[Hooks {
     // `push r15`, `push r14`, `push rsi`, `push rdi`; `push rbx` and
     // `sub rsp, 40h` follow.
     render_phases_create: Some(Function { rva: 0x1D8_7EF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] }),
+    // The ring at 0x9C3_BA30 is taken from at 0x9C3_BE4C and counted at
+    // 0x9C3_BE50 under the lock at 0x9C3_BE30 (`frame_subrender_worker_main`,
+    // `frame_run_render_phases`); a job holds its phase record at +0 and
+    // that record's number (+0x1C) at +8. From Edynu's larp-amd-rdna
+    // (03205382, 790d789b), the same build.
+    phase_jobs: Some(PhaseJobs {
+        lock: 0x9C3_BE30,
+        lock_fn: 0x4E9_B640,
+        unlock_fn: 0x4E9_B630,
+        ring: 0x9C3_BA30,
+        taken: 0x9C3_BE4C,
+        queued: 0x9C3_BE50,
+        pushed: 0x9C3_BE48,
+        id: 8,
+        full_checks: &[
+            // `frame_run_render_phases`, a barrier's nulls (one a thread).
+            QueueFullCheck {
+                rva: 0x43C_3B46,
+                old: &[0x8B, 0x05, 0x04, 0x83, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xAE, 0x00, 0x00, 0x00],
+                lock_in_rdi: false,
+                slot_in_r14: false,
+            },
+            // `frame_run_render_phases`, a parallel phase's job.
+            QueueFullCheck {
+                rva: 0x43C_3C7C,
+                old: &[0x8B, 0x05, 0xCE, 0x81, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xA5, 0x03, 0x00, 0x00],
+                lock_in_rdi: false,
+                slot_in_r14: true,
+            },
+            // The recording threads' shutdown (rva 0x43C_30F0), a null a thread.
+            QueueFullCheck {
+                rva: 0x43C_3155,
+                old: &[0x8B, 0x05, 0xF5, 0x8C, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xE3, 0x00, 0x00, 0x00],
+                lock_in_rdi: true,
+                slot_in_r14: false,
+            },
+        ],
+    }),
+    // `cmd_chunk_new` (rva 0x49B0) takes from the spare tokens here.
+    command_chunks: Some(CommandChunks { spare: 0x9C3_D7EC }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.
@@ -2259,6 +2363,28 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_queue_table_is_consistent() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").expect("the build");
+        let j = h.phase_jobs.expect("the build's phase queue");
+        // The ring of 128 eight-byte pointers ends before its lock and indices.
+        assert_eq!(j.ring + 128 * 8, j.lock);
+        assert!(j.lock < j.pushed && j.pushed < j.taken && j.taken < j.queued);
+        assert_eq!(j.full_checks.len(), 3);
+        assert_eq!(j.full_checks.iter().filter(|s| s.slot_in_r14).count(), 1);
+        for s in j.full_checks {
+            assert_eq!(s.old.len(), 17, "{:#x}", s.rva);
+            // mov eax, [rip+d] reads the queued count.
+            assert_eq!(s.old[..2], [0x8B, 0x05], "{:#x}", s.rva);
+            let disp = i32::from_le_bytes(s.old[2..6].try_into().unwrap()) as isize;
+            assert_eq!((s.rva + 6).wrapping_add_signed(disp), j.queued, "{:#x}", s.rva);
+            // cmp eax, 80h; jz rel32.
+            assert_eq!(s.old[6..13], [0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84], "{:#x}", s.rva);
+        }
+        // The spare chunk tokens sit just before the five-rank budget table.
+        assert_eq!(h.command_chunks.expect("the build's chunk tokens").spare + 4, 0x9C3_D7F0);
+    }
 
     #[test]
     fn weather_hook_table_is_consistent() {
