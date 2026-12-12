@@ -497,7 +497,7 @@ pub extern "system" fn XApuEnqueueCommand(
             input: std::ptr::null(),
         }),
     });
-    let (commands, command) = {
+    let (commands, to_run) = {
         let mut state = lock(connection);
         if state.queued[stream] >= connection.per_stream {
             return QUEUE_FULL;
@@ -511,28 +511,32 @@ pub extern "system" fn XApuEnqueueCommand(
         // Counted while the state is held, so a disconnect after this
         // command was queued waits for it.
         connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-        (state.commands, command)
+        let job = Job {
+            shared: Arc::clone(&connection.shared),
+            stream,
+            signal,
+            wake_owed: connection.asynchronous,
+            command,
+            pending,
+        };
+        // Handed to the stream's worker while the state is still held, so two
+        // threads enqueueing on one stream reach the worker in the order their
+        // results were queued. The channel is unbounded and the workers never
+        // take this state, so sending under it cannot block or deadlock.
+        let to_run = if connection.asynchronous {
+            let workers = workers();
+            // The thread is gone: run the job here, after the state is let go.
+            workers[stream % workers.len()].lock().unwrap_or_else(|e| e.into_inner()).send(job).err().map(|back| back.0)
+        } else {
+            Some(job)
+        };
+        (state.commands, to_run)
     };
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(commands) };
     }
-    let job = Job {
-        shared: Arc::clone(&connection.shared),
-        stream,
-        signal,
-        wake_owed: connection.asynchronous,
-        command,
-        pending,
-    };
-    if connection.asynchronous {
-        let workers = workers();
-        let sent = workers[stream % workers.len()].lock().unwrap_or_else(|e| e.into_inner()).send(job);
-        if let Err(back) = sent {
-            // The thread is gone: run it here.
-            run(back.0);
-        }
-    } else {
+    if let Some(job) = to_run {
         run(job);
     }
     S_OK

@@ -18,7 +18,9 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);
-    if ms <= 2 {
+    // Only real 1-2 ms sleeps mark a pacing thread: a Sleep(0) poller must not
+    // be raised into Pro Audio, where it would spin over the thread it waits on.
+    if (1..=2).contains(&ms) {
         pacer();
     }
     // SAFETY: plain wait.
