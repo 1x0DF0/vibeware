@@ -1053,7 +1053,115 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+/// How zlib streams are inflated (`LARP_INFLATE`): by default libdeflate (libdeflate 1.27's
+/// whole-buffer decompression, Eric Biggers, MIT, through `libdeflate-sys`; ported from
+/// Edynu/larp-amd-rdna, the idea from dsvk/bandaid); `zlib-rs` (or `zlib`) as before; `check`
+/// (both; libdeflate's result is compared with zlib-rs's, which is kept). The same bytes either way:
+/// both check the stream's Adler-32 and accept it only when it ends inside `out` (larp-amd's `check`
+/// found no stream that differed in 524,288 of a city drive). zlib-rs took 2.4% of the whole
+/// process's processor time in a sampled minute of city driving (5900X).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InflateWith {
+    ZlibRs,
+    Libdeflate,
+    Check,
+}
+
+fn inflate_with() -> InflateWith {
+    static WITH: OnceLock<InflateWith> = OnceLock::new();
+    *WITH.get_or_init(|| {
+        let with = match std::env::var("LARP_INFLATE").ok().as_deref().map(str::trim) {
+            Some("zlib-rs" | "zlib") => InflateWith::ZlibRs,
+            Some("check") => InflateWith::Check,
+            _ => InflateWith::Libdeflate,
+        };
+        match with {
+            InflateWith::ZlibRs => tracing::info!("dstorage: zlib streams inflated with zlib-rs (LARP_INFLATE)"),
+            InflateWith::Check => tracing::info!("dstorage: zlib streams inflated with zlib-rs and checked against libdeflate (LARP_INFLATE=check)"),
+            InflateWith::Libdeflate => {}
+        }
+        with
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    match inflate_with() {
+        InflateWith::ZlibRs => inflate_zlib_rs(source, out),
+        InflateWith::Libdeflate => inflate_libdeflate(source, out).unwrap_or_else(|| inflate_zlib_rs(source, out)),
+        InflateWith::Check => {
+            let kept = inflate_zlib_rs(source, out);
+            let mut other = vec![0u8; out.len()];
+            if let Some(got) = inflate_libdeflate(source, &mut other) {
+                static CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+                let same = inflated_alike(&kept, out, &got, &other);
+                let n = CHECKED[0].fetch_add(1, Ordering::Relaxed) + 1;
+                if !same && CHECKED[1].fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(bytes = source.len(), "dstorage: libdeflate inflated a zlib stream differently from zlib-rs (LARP_INFLATE=check; said once)");
+                }
+                if n.is_power_of_two() && n >= 1024 {
+                    let differed = CHECKED[1].load(Ordering::Relaxed);
+                    tracing::info!(streams = n, differed, "dstorage: LARP_INFLATE=check");
+                }
+            }
+            kept
+        }
+    }
+}
+
+/// Whether two inflations of one stream agree: both failed, or both wrote the same bytes.
+fn inflated_alike(a: &Result<usize, HRESULT>, a_out: &[u8], b: &Result<usize, HRESULT>, b_out: &[u8]) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => a == b && a_out[..*a] == b_out[..*b],
+        (Err(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+/// [`inflate_into`] by libdeflate (`libdeflate-sys`), one decompressor a thread; `None` if none could
+/// be made (out of memory), when the caller falls back to zlib-rs.
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<Result<usize, HRESULT>> {
+    struct Decompressor(*mut libdeflate_sys::libdeflate_decompressor);
+    impl Drop for Decompressor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the decompressor this owns, freed once.
+                unsafe { libdeflate_sys::libdeflate_free_decompressor(self.0) };
+            }
+        }
+    }
+    thread_local! {
+        // SAFETY: a plain allocation; null when out of memory.
+        static DECOMPRESSOR: Decompressor = Decompressor(unsafe { libdeflate_sys::libdeflate_alloc_decompressor() });
+    }
+    DECOMPRESSOR.with(|d| {
+        if d.0.is_null() {
+            return None;
+        }
+        let (mut used, mut written) = (0usize, 0usize);
+        // SAFETY: this thread's live decompressor; the input and output slices are valid for the lengths
+        // passed (an empty `out` is never written). With `actual_in_nbytes_ret` given, bytes after the
+        // stream in `source` are left alone, as zlib-rs leaves them.
+        let r = unsafe {
+            libdeflate_sys::libdeflate_zlib_decompress_ex(
+                d.0,
+                source.as_ptr().cast(),
+                source.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut used,
+                &mut written,
+            )
+        };
+        Some(if r == libdeflate_sys::libdeflate_result_LIBDEFLATE_SUCCESS && written <= out.len() {
+            Ok(written)
+        } else {
+            tracing::debug!(result = r, "dstorage: zlib stream (libdeflate)");
+            Err(INVALID_DATA)
+        })
+    })
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1333,5 +1441,73 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+
+    /// Data a little like the title's: runs, repeats and noise, so the stream has stored, fixed and
+    /// dynamic-Huffman work to do.
+    fn sample() -> Vec<u8> {
+        let mut x = 0x2545_F491_u32;
+        let mut v = Vec::with_capacity(300_000);
+        for i in 0..300_000u32 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v.push(match (i / 4096) % 3 {
+                0 => (i % 251) as u8,
+                1 => b"larp dstorage zlib "[(i % 19) as usize],
+                _ => x as u8,
+            });
+        }
+        v
+    }
+
+    fn zlib(data: &[u8], level: i32) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
+        let config = zlib_rs::DeflateConfig { level, ..Default::default() };
+        let (packed, rc) = zlib_rs::compress_slice(&mut buf, data, config);
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        packed.to_vec()
+    }
+
+    /// libdeflate and zlib-rs inflate the same streams to the same bytes, and agree on what they
+    /// refuse: a corrupt Adler-32, a stream longer than its output, a truncated stream. Bytes after
+    /// the stream are ignored by both, and a stream shorter than its output passes.
+    #[test]
+    fn libdeflate_and_zlib_rs_inflate_alike() {
+        let data = sample();
+        for level in [0, 1, 6, 9] {
+            let packed = zlib(&data, level);
+            let mut trailing = packed.clone();
+            trailing.extend_from_slice(&[0xAB; 37]);
+            let mut bad_sum = packed.clone();
+            *bad_sum.last_mut().unwrap() ^= 1;
+            let truncated = &packed[..packed.len() / 2];
+            let cases: [(&[u8], usize, bool); 6] = [
+                (&packed, data.len(), true),
+                (&trailing, data.len(), true),
+                (&packed, data.len() + 1000, true),
+                (&packed, data.len() - 1, false),
+                (&bad_sum, data.len(), false),
+                (truncated, data.len(), false),
+            ];
+            for (i, (source, out_len, ok)) in cases.into_iter().enumerate() {
+                let (mut a, mut b) = (vec![0u8; out_len], vec![0u8; out_len]);
+                let ra = inflate_zlib_rs(source, &mut a);
+                let rb = inflate_libdeflate(source, &mut b).expect("a decompressor");
+                assert!(inflated_alike(&ra, &a, &rb, &b), "level {level} case {i}: {ra:?} vs {rb:?}");
+                assert_eq!(ra.is_ok(), ok, "level {level} case {i}: {ra:?}");
+                if let Ok(n) = ra {
+                    assert_eq!(&a[..n], &data[..], "level {level} case {i}");
+                }
+            }
+        }
+        let empty = zlib(&[], 6);
+        let (ra, rb) = (inflate_zlib_rs(&empty, &mut []), inflate_libdeflate(&empty, &mut []).unwrap());
+        assert_eq!((ra, rb), (Ok(0), Ok(0)));
     }
 }

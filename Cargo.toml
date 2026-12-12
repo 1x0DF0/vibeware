@@ -38,6 +38,9 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (Eric Biggers, MIT), its whole-buffer zlib decompression for the storage emulation
+# (`LARP_INFLATE`, default; from Edynu/larp-amd-rdna, the idea from dsvk/bandaid), built from the crate's bundled source.
+libdeflate-sys = "1.27"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
