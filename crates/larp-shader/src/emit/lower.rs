@@ -2244,6 +2244,25 @@ pub fn rdna4_hair_wave64() -> bool {
     }
 }
 
+/// Whether the console's `v_max_f32`/`v_min_f32` are DXIL's FMax/FMin as they are ([`Lower::max_min`])
+/// instead of with -0 ordered below +0 by a select when both are zeros (about 6 instructions more): on
+/// by default on an RDNA 2 or RDNA 4 host ([`set_host_rdna2`], [`set_host_rdna4`]), else off;
+/// `LARP_PLAIN_MINMAX=0|1` overrides.
+///
+/// Why: AMD's FMax/FMin order the zeros as the console's instructions do. Checked against the select
+/// for every f32 with 16 special values (both zeros, both infinities, NaNs, denormals, the largest),
+/// both orders, waves of 32 and 64, no difference: on an RX 6900 XT (RDNA 2, driver 26.11.2) and on an
+/// RX 9070 XT (RDNA 4, driver 32.0.32015.7029). RDNA 3 is not checked. Port of Edynu/larp-amd-rdna
+/// 035498688 and 44ff607b6. Part of the shader cache key ([`crate::SWITCHES`], the `plain_minmax`
+/// revision in `key.rs`).
+pub fn plain_minmax() -> bool {
+    match std::env::var("LARP_PLAIN_MINMAX").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed) || host_is_rdna4(),
+    }
+}
+
 /// The program [`rdna4_hair_wave64`] is about.
 pub(super) const RDNA4_HAIR_SHADOW: u64 = 0x0a5e_cfee_6b79_e13b;
 
@@ -2290,6 +2309,16 @@ mod rdna4_tests {
         assert!(rdna4_hair_wave64());
         TEST_HOST_RDNA4.set(Some(false));
         assert!(!rdna4_hair_wave64());
+        TEST_HOST_RDNA4.set(was);
+    }
+
+    #[test]
+    fn plain_minmax_is_on_by_default_on_rdna4() {
+        if std::env::var_os("LARP_PLAIN_MINMAX").is_some() {
+            return;
+        }
+        let was = TEST_HOST_RDNA4.replace(Some(true));
+        assert!(plain_minmax());
         TEST_HOST_RDNA4.set(was);
     }
 }
@@ -5272,6 +5301,10 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if plain_minmax() {
+            // (the host's are the console's own, -0 below +0: [`plain_minmax`])
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
