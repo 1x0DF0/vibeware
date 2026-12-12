@@ -231,11 +231,18 @@ pub(crate) fn threads_for(per: usize, most: usize) -> usize {
 
 /// The calling worker thread at `THREAD_PRIORITY_HIGHEST`, so render and
 /// other busy threads do not hold audio up (vodka v0.5.1 kept it so on all
-/// processors after lowering it on 12 or fewer brought crackling back).
+/// processors after lowering it on 12 or fewer brought crackling back), and
+/// in Windows' class for sound threads unless `LARP_SOUND_THREADS=0`
+/// (`audio::sound_threads`): their results feed the title's mixer.
 pub(crate) fn raise_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
     // SAFETY: this thread's own pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    if super::audio::sound_threads() {
+        let class = super::audio::sound_class();
+        let name = std::thread::current().name().unwrap_or("").to_owned();
+        tracing::info!(thread = %name, class, "audio worker: in Windows' class for sound threads (LARP_SOUND_THREADS)");
+    }
 }
 
 /// The decoder threads, one per 4 logical processors (1 to 4); a stream's
@@ -452,6 +459,7 @@ pub extern "system" fn XApuEnqueueCommand(
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    super::audio::sound_thread_seen();
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
     let stream = id.stream as usize;

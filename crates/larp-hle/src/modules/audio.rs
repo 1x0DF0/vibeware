@@ -1177,6 +1177,57 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// `LARP_SOUND_THREADS` (default on; `0` off): whether the sound threads go
+/// into Windows' multimedia class for sound threads ("Pro Audio", MMCSS):
+/// the title's mixer (its first `ADVANCE_XMA_READ`), the thread queueing APU
+/// commands (`XApuEnqueueCommand`), up to three title threads that pace them
+/// (`waits::pacer`), the XMA decoder (unless `LARP_XMA_PRIORITY` is given)
+/// and the `LARP_AUDIO_ASYNC` workers (`larp-apu-*`, `larp-dsp-*`).
+/// `0`: every thread at the priority it had.
+///
+/// On the console the sound hardware and a core of its own keep the mixer
+/// on time. Here they are a few threads among dozens on cores that may all
+/// be busy, and the title sets a dozen of its own threads to the highest
+/// ordinary priority; a mixer that waits its turn for a core hands Windows
+/// its sound late, and the output crackles. Measured upstream (LarpCity
+/// c2e107838, by unluckiestly/beamdotdev) on an i5-9600K at 17 fps: 130 to
+/// 190 holes of 10 ms in 10 s of output at normal priority, 6 to 22 in
+/// this class.
+pub(crate) fn sound_threads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // Unit tests leave their threads alone.
+    *ON.get_or_init(|| !cfg!(test) && std::env::var("LARP_SOUND_THREADS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Puts the calling thread in Windows' class for sound threads ("Pro
+/// Audio", which runs above every thread of a game); false if Windows
+/// refused.
+pub(crate) fn sound_class() -> bool {
+    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+    let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut index = 0u32;
+    // SAFETY: a null-terminated name and an output for the task index; the
+    // handle stays with the thread for its life.
+    !unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) }.is_null()
+}
+
+thread_local! {
+    static SOUND_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling title thread works on its sound: it takes decoded sound out
+/// of the rings (its mixer) or queues APU commands. From now on it runs in
+/// Windows' class for sound threads (`sound_threads`); logged once a thread.
+pub(crate) fn sound_thread_seen() {
+    if SOUND_THREAD.replace(true) || !sound_threads() {
+        return;
+    }
+    let class = sound_class();
+    // SAFETY: the current thread's id.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    tracing::info!(thread, class, "a thread of the title works on its sound: in Windows' class for sound threads");
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -1190,16 +1241,24 @@ fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
-            let priority = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+            let asked = std::env::var("LARP_XMA_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok());
+            let priority = asked.map_or(1, |p| p.clamp(-2, 2));
+            // Not asked for: Windows' class for sound threads (`sound_threads`).
+            let classed = asked.is_none() && sound_threads();
+            tracing::info!(priority, classed, "XMA decoder: thread (LARP_XMA_PRIORITY, LARP_SOUND_THREADS)");
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(move || {
                     #[cfg(windows)]
-                    if priority != 0 {
+                    if classed {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+                        };
+                        let class = sound_class();
+                        // SAFETY: this thread's own priority.
+                        let set = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
+                        tracing::info!(class, set, "XMA decoder: sound class, time critical");
+                    } else if priority != 0 {
                         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                         // SAFETY: this thread's own priority.
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
@@ -1234,7 +1293,10 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
                 }
             }
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => {
+            sound_thread_seen();
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0))
+        }
         _ => return false,
     }
     true
