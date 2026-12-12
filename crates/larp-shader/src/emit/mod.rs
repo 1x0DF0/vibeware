@@ -125,8 +125,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_index_apart, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna2,
+    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_index_apart, heap_nonuniform_programs, host_is_rdna4, host_max_wave, host_uses_wave32,
+    rdna4_hair_wave64, set_host_amd, set_host_max_wave, set_host_rdna2, set_host_rdna4,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -694,16 +694,31 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+    let emit = || {
+        ir::with_gone(by_hash::stripped_gone(c), || {
+            match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
             }
-            r => r,
-        }
-    })
+        })
+    };
+    // RDNA 4, a host translating for waves of 32: the hair shadow program as the console runs
+    // it, in native 64-lane waves ([`lower::rdna4_hair_wave64`]), here so that every emit path
+    // (runtime and the offline translator) takes the same form. As before where that form does
+    // not translate.
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::rdna4_hair_wave64_here()
+        && by_hash::hash(c) == lower::RDNA4_HAIR_SHADOW
+        && let Ok(shader) = lower::with_native_wave64(emit)
+    {
+        return Ok(shader);
+    }
+    emit()
 }
 
 /// [`emit`]: the forms tried.

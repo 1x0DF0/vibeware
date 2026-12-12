@@ -2202,6 +2202,98 @@ pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD RDNA 4 under Windows: an RX 9000 card whose
+/// PCI device id is one of those checked (larp-gpu `amdgen::rdna4_checked`). Unknown ids and
+/// Wine stay on the generic forms.
+pub fn set_host_rdna4(on: bool) {
+    HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_rdna4`] as given, whatever [`set_host_rdna4`] said.
+    pub(super) static TEST_HOST_RDNA4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`set_host_rdna4`] said the host GPU is AMD RDNA 4.
+pub fn host_is_rdna4() -> bool {
+    #[cfg(test)]
+    if let Some(rdna4) = TEST_HOST_RDNA4.get() {
+        return rdna4;
+    }
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the hair shadow compute program (`CS_GenerateShadowMasks_HairOnly`,
+/// [`RDNA4_HAIR_SHADOW`]) is translated for native 64-lane waves on an RDNA 4 host that
+/// translates for waves of 32 (`LARP_HOST_MAX_WAVE=32`, `wave_lanes = 32`): on by default on
+/// an RDNA 4 host ([`host_is_rdna4`]), else off; `LARP_RDNA4_HAIR_WAVE64=0|1` overrides.
+///
+/// Why: as two host waves of 32 it takes 172 group barriers inside its loop; its wave64 form
+/// removed the GPU spikes in cutscenes and face close-ups on RDNA 4 (LaVolpeDiPippo/larpers
+/// c063d4de7, 1ff11f347, ce6019986, issue #386). A host translating for 64-lane waves already
+/// runs it so. Part of the shader cache key ([`crate::SWITCHES`], the `rdna4_hair_wave64`
+/// revision in `key.rs`).
+pub fn rdna4_hair_wave64() -> bool {
+    match std::env::var("LARP_RDNA4_HAIR_WAVE64").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_rdna4(),
+    }
+}
+
+/// The program [`rdna4_hair_wave64`] is about.
+pub(super) const RDNA4_HAIR_SHADOW: u64 = 0x0a5e_cfee_6b79_e13b;
+
+/// Whether [`rdna4_hair_wave64`] applies on this host: an AMD card (one that runs 64-lane waves
+/// whatever it translates for), the switch on, and translating for waves of 32 by
+/// the host's setting (not [`with_forced_wave32`]'s retry, which means wave64 forms failed).
+pub(super) fn rdna4_hair_wave64_here() -> bool {
+    host_is_amd() && rdna4_hair_wave64() && HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_native_wave64`].
+    static NATIVE_WAVE64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (one program's translation) with the forms for native 64-lane waves on a host that
+/// translates for 32 ([`rdna4_hair_wave64`]), without changing any other program's forms.
+pub(super) fn with_native_wave64<R>(f: impl FnOnce() -> R) -> R {
+    let was = NATIVE_WAVE64.replace(true);
+    let result = f();
+    NATIVE_WAVE64.set(was);
+    result
+}
+
+#[cfg(test)]
+mod rdna4_tests {
+    use super::*;
+
+    #[test]
+    fn native_wave64_takes_the_64_lane_forms_for_its_program_only() {
+        let was = TEST_HOST_WAVE32.replace(Some(true));
+        assert!(host_uses_wave32());
+        assert!(!with_native_wave64(host_uses_wave32));
+        assert!(host_uses_wave32());
+        TEST_HOST_WAVE32.set(was);
+    }
+
+    #[test]
+    fn hair_wave64_follows_the_rdna4_host_by_default() {
+        if std::env::var_os("LARP_RDNA4_HAIR_WAVE64").is_some() {
+            return;
+        }
+        let was = TEST_HOST_RDNA4.replace(Some(true));
+        assert!(rdna4_hair_wave64());
+        TEST_HOST_RDNA4.set(Some(false));
+        assert!(!rdna4_hair_wave64());
+        TEST_HOST_RDNA4.set(was);
+    }
+}
+
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
 /// on by default on every AMD host, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
@@ -2574,8 +2666,9 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
-    // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
-    if LANE_PAIRS.get() {
+    // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's; one
+    // program translated for native 64-lane waves, `with_native_wave64`)
+    if LANE_PAIRS.get() || NATIVE_WAVE64.get() {
         return false;
     }
     #[cfg(test)]

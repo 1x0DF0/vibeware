@@ -51,6 +51,21 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     }
 }
 
+/// The RX 9000 device ids the RDNA 4-only shader forms were checked on (`set_host_rdna4`). Unknown
+/// ids stay on the generic forms: this is a list, not the [`generation`] range (port of
+/// LaVolpeDiPippo/larpers 87a5106d0).
+const RDNA4_CHECKED: [u32; 3] = [
+    0x7550, // RX 9070 XT / 9070 / 9070 GRE
+    0x7551, // Radeon AI PRO R9700
+    0x7590, // RX 9060 XT / RX 9060
+];
+
+/// Whether the AMD card with PCI device id `device_id` is an RDNA 4 card the RDNA 4-only shader
+/// forms were checked on ([`RDNA4_CHECKED`]).
+pub(crate) fn rdna4_checked(device_id: u32) -> bool {
+    RDNA4_CHECKED.contains(&device_id)
+}
+
 /// Whether the RX 6000 workarounds go on: by the generation where the table knows the card, else
 /// (an unknown id, RDNA 1) by the driver rule, no byte offset views.
 pub(crate) fn rdna2_workarounds(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
@@ -78,6 +93,15 @@ pub(crate) fn driver_version(umd: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdna4_checked_is_an_exact_list() {
+        assert!(rdna4_checked(0x7590)); // RX 9060 XT
+        assert!(rdna4_checked(0x7550)); // RX 9070 XT
+        assert!(!rdna4_checked(0x7591));
+        assert!(!rdna4_checked(0x744c)); // RX 7900 XTX
+        assert!(RDNA4_CHECKED.iter().all(|&id| generation(id) == Some(AmdGen::Rdna4)));
+    }
 
     #[test]
     fn generation_by_device_id() {

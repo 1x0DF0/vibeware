@@ -52,6 +52,9 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // AMD: uniform and non-uniform heap handles' indices kept apart in `opt::merge`
     // (`heap_index_apart`, amdxc64 crash `+0x861b9f`).
     ("heap_index_apart", 1),
+    // RDNA 4 translating for waves of 32: the hair shadow program in native 64-lane waves
+    // (`rdna4_hair_wave64`).
+    ("rdna4_hair_wave64", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -68,6 +71,7 @@ fn takes(name: &str) -> bool {
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "amd_split_joins" => lower::host_is_amd(),
         "heap_index_apart" => lower::heap_index_apart(),
+        "rdna4_hair_wave64" => lower::rdna4_hair_wave64_here(),
         _ => true,
     }
 }
